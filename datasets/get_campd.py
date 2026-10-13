@@ -5,11 +5,12 @@ from datetime import datetime, timedelta
 from tzfpy import get_tz
 
 sys.path.append('../emit-retr/')
-from config import CONFIG
+
+CAMPD_KEY_PATH = '/orcd/pool/005/dvaron_shared/kgauld/emit-nox-plumes/secrets/CAMPD_APIKEY'
 
 
 def get_emission_rate(plant_info, obs_time, lead_time):
-    with open(CONFIG['campd_key'], 'r', encoding='utf-8') as file:
+    with open(CAMPD_KEY_PATH, 'r', encoding='utf-8') as file:
         API_KEY = file.read()
 
     laglead = timedelta(days=1)
@@ -48,7 +49,7 @@ def get_emission_rate(plant_info, obs_time, lead_time):
 
 
 def get_emissions(plant_info, obs_time, lead_time):
-    with open(CONFIG['campd_key'], 'r', encoding='utf-8') as file:
+    with open(CAMPD_KEY_PATH, 'r', encoding='utf-8') as file:
         API_KEY = file.read()
 
     laglead = timedelta(days=1)
