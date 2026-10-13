@@ -36,8 +36,13 @@ For each TEMPO_NO2_L2 granule intersecting the time span and search area:
      whole time span.
   5. Separately (and with no effect on the grid above), the HRRR wind at the
      source location is looked up once per unique granule observation hour
-     and averaged across all those hours -- speed as a plain mean, direction
-     as a vector (u/v) mean -- and recorded in the output file's metadata.
+     and averaged across all those hours, and recorded in the output file's
+     metadata. By default this is the wind at HRRR's own planetary boundary
+     layer height for that hour (--wind-source pblh; --pblh-mode picks the
+     wind at PBLH or the 10 m..PBLH layer mean); --wind-source 10m uses the
+     10 m wind instead. Speed is reported both as a plain mean of the hourly
+     speeds and as the resultant (magnitude of the mean u/v vector); direction
+     is the direction of that mean vector.
      This is informational only: unlike tempo_no2_scene_average_wind_rotated.py,
      nothing here is rotated into a wind-relative frame.
 
@@ -68,7 +73,7 @@ import pyproj
 import xarray as xr
 
 sys.path.append('datasets/')
-from get_hrrr import get_hrrr_wind_10m, _wind_dir_from_uv
+from get_hrrr import get_hrrr_wind_10m, get_hrrr_wind_pblh, _wind_dir_from_uv
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
@@ -105,6 +110,14 @@ def parse_args():
                          "granule's size) at full spatial resolution -- no cropping, so a future run with a "
                          "different --radius-km/--lat/--lon over the same cached granules still works. "
                          "Mutually pointless with --cleanup-downloads (nothing would be left to slim).")
+    p.add_argument("--wind-source", choices=["pblh", "10m"], default="pblh",
+                    help="HRRR wind recorded in the output metadata: the wind at HRRR's planetary boundary "
+                         "layer height for each hour (default; see --pblh-mode), or the 10 m surface wind. "
+                         "'pblh' fetches only the needed messages of each hour's wrfprs file (~50 MB of ~340 MB) "
+                         "via .idx byte ranges.")
+    p.add_argument("--pblh-mode", choices=["level", "layer"], default="level",
+                    help="With --wind-source pblh: 'level' = wind at z = PBLH (default); 'layer' = mean wind "
+                         "over 10 m..PBLH (mixed-layer mean).")
     p.add_argument("--hrrr-cache", default=None,
                     help="Local cache dir for HRRR GRIB/wind-value files, used only to compute the mean wind "
                          "speed/direction recorded in the output metadata (default: <outdir>/_hrrr_cache). "
@@ -325,19 +338,23 @@ def granule_hour(fileobj):
     return t_mean.replace(minute=0, second=0, microsecond=0, tzinfo=None)
 
 
-def _wind_cache_path(cache_dir, hour_dt, lat, lon):
-    # Matches tempo_no2_scene_average_wind_rotated.py's naming for the 10m case
-    # (wind_{source}_{tag}_..., source=tag="10m") exactly, so a --hrrr-cache dir
-    # already populated by that script is reused here instead of re-fetched.
+def _wind_cache_path(cache_dir, hour_dt, lat, lon, wind_source, pblh_mode="level"):
+    # Same naming as tempo_no2_scene_average_wind_rotated.py (wind_{source}_{tag}_...), so a
+    # --hrrr-cache dir already populated by that script is reused here instead of re-fetched.
+    tag = pblh_mode if wind_source == "pblh" else "10m"
     d = os.path.join(cache_dir, "_wind_value_cache")
     os.makedirs(d, exist_ok=True)
-    return os.path.join(d, f"wind_10m_10m_{lat:.4f}_{lon:.4f}_{hour_dt:%Y%m%dT%H}.json")
+    return os.path.join(d, f"wind_{wind_source}_{tag}_{lat:.4f}_{lon:.4f}_{hour_dt:%Y%m%dT%H}.json")
 
 
-def _grib_path_for_hour(cache_dir, hour_dt):
-    """Reconstructs get_hrrr.py's deterministic download path for an hour without
-    calling it, so a cache hit can also sweep a stray leftover GRIB file."""
-    return os.path.join(cache_dir, f"{hour_dt:%Y%m%d}.hrrr.t{hour_dt:%H}z.wrfsfcf00.grib2")
+def _grib_paths_for_hour(cache_dir, hour_dt, wind_source):
+    """Reconstructs get_hrrr.py's deterministic download path(s) for an hour without
+    calling it, so a cache hit can also sweep stray leftover GRIB files. For 'pblh' that
+    includes the small wrfprs subset file plus the full wrfprs/wrfsfc files older runs or
+    fallbacks may leave."""
+    names = (["wrfprsf00.pblh.grib2", "wrfprsf00.grib2", "wrfsfcf00.grib2"] if wind_source == "pblh"
+             else ["wrfsfcf00.grib2"])
+    return [os.path.join(cache_dir, f"{hour_dt:%Y%m%d}.hrrr.t{hour_dt:%H}z.{n}") for n in names]
 
 
 def _cleanup_grib(grib_path):
@@ -359,32 +376,49 @@ def _cleanup_grib(grib_path):
             pass
 
 
-def fetch_wind_10m(hour_dt, lat, lon, cache_dir, cleanup_grib=False):
-    """Looks up (and persistently caches) the HRRR 10m wind at (lat, lon) for one hour.
-    Used only for the mean wind speed/direction recorded in the output metadata --
-    this script does not rotate anything with it. If the fetch fails (e.g. a
-    corrupted/truncated GRIB left by an interrupted download), the cached GRIB + any
-    stale cfgrib .idx sidecar are deleted and the fetch is retried once."""
-    cache_path = _wind_cache_path(cache_dir, hour_dt, lat, lon)
+def _cleanup_gribs(grib_paths):
+    for g in grib_paths:
+        _cleanup_grib(g)
+
+
+def _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, pblh_mode, cache_dir):
+    """Returns (result dict, list of GRIB paths this fetch used)."""
+    if wind_source == "pblh":
+        w = get_hrrr_wind_pblh(lat, lon, hour_dt, mode=pblh_mode, cache=cache_dir)
+        result = {"dir_from_deg": w["dir_from_deg"], "speed_ms": w["speed_ms"], "u_ms": w["u_ms"], "v_ms": w["v_ms"],
+                  "pblh_m": w["pblh_m"]}
+        return result, [w.get("grib_path"), w.get("grib_path_sfc")]
+    w = get_hrrr_wind_10m(lat, lon, hour_dt, cache=cache_dir)
+    result = {"dir_from_deg": w["dir_from_deg"], "speed_ms": w["speed_ms"], "u_ms": w["u10_ms"], "v_ms": w["v10_ms"]}
+    return result, [w.get("grib_path")]
+
+
+def fetch_wind(hour_dt, lat, lon, wind_source, pblh_mode, cache_dir, cleanup_grib=False):
+    """Looks up (and persistently caches) the HRRR wind at (lat, lon) for one hour: at the
+    boundary layer height (wind_source="pblh") or the 10 m wind. Used only for the mean wind
+    speed/direction recorded in the output metadata -- this script does not rotate anything
+    with it. If the fetch fails (e.g. a corrupted/truncated GRIB left by an interrupted
+    download), the cached GRIBs + any stale cfgrib .idx sidecars are deleted and the fetch is
+    retried once."""
+    cache_path = _wind_cache_path(cache_dir, hour_dt, lat, lon, wind_source, pblh_mode)
     if os.path.isfile(cache_path):
         with open(cache_path) as f:
             result = json.load(f)
         if cleanup_grib:
-            _cleanup_grib(_grib_path_for_hour(cache_dir, hour_dt))
+            _cleanup_gribs(_grib_paths_for_hour(cache_dir, hour_dt, wind_source))
         return result
 
     try:
-        w = get_hrrr_wind_10m(lat, lon, hour_dt, cache=cache_dir)
+        result, gribs = _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, pblh_mode, cache_dir)
     except Exception as e:
         print(f"  [hrrr] fetch failed for {hour_dt} ({e}); deleting cached GRIB/index and retrying once...", flush=True)
-        _cleanup_grib(_grib_path_for_hour(cache_dir, hour_dt))
-        w = get_hrrr_wind_10m(lat, lon, hour_dt, cache=cache_dir)
+        _cleanup_gribs(_grib_paths_for_hour(cache_dir, hour_dt, wind_source))
+        result, gribs = _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, pblh_mode, cache_dir)
 
-    result = {"dir_from_deg": w["dir_from_deg"], "speed_ms": w["speed_ms"], "u_ms": w["u10_ms"], "v_ms": w["v10_ms"]}
     with open(cache_path, "w") as f:
         json.dump(result, f)
     if cleanup_grib:
-        _cleanup_grib(w.get("grib_path"))
+        _cleanup_gribs(gribs)
     return result
 
 
@@ -476,25 +510,36 @@ def main():
         print(f"Opening {len(results)} granule streams...", flush=True)
         files = earthaccess.open(results)
 
-    # --- Wind metadata: HRRR wind averaged across all granule observation hours,
-    # recorded in the output for reference. Does not affect the grid above --
-    # nothing is rotated. ---
+    # --- Wind metadata: HRRR wind (at PBLH by default) averaged across all granule
+    # observation hours, recorded in the output for reference. Does not affect the
+    # grid above -- nothing is rotated. ---
     hrrr_cache = args.hrrr_cache or os.path.join(args.outdir, "_hrrr_cache")
     os.makedirs(hrrr_cache, exist_ok=True)
     hour_results = run_concurrent(granule_hour, files, args.workers, "Granule hour lookup")
     unique_hours = sorted(set(h for h in hour_results if h is not None))
-    wind_fn = functools.partial(fetch_wind_10m, lat=args.lat, lon=args.lon, cache_dir=hrrr_cache, cleanup_grib=args.cleanup_hrrr_grib)
+    wind_fn = functools.partial(fetch_wind, lat=args.lat, lon=args.lon, wind_source=args.wind_source,
+                                pblh_mode=args.pblh_mode, cache_dir=hrrr_cache, cleanup_grib=args.cleanup_hrrr_grib)
     wind_results = run_concurrent(wind_fn, unique_hours, args.wind_workers, "HRRR wind fetch")
     winds = [w for w in wind_results if w is not None]
+    nan = float("nan")
+    wind_stats = dict(mean_wind_speed_ms=nan, resultant_wind_speed_ms=nan, mean_wind_direction_from_deg=nan,
+                      mean_pblh_m=nan, n_wind_hours=len(winds))
     if winds:
-        mean_wind_speed_ms = float(np.mean([w["speed_ms"] for w in winds]))
-        mean_wind_direction_deg = float(_wind_dir_from_uv(
-            np.mean([w["u_ms"] for w in winds]), np.mean([w["v_ms"] for w in winds])
-        ))
-        print(f"Mean wind over {len(winds)} hour(s): {mean_wind_speed_ms:.2f} m/s from {mean_wind_direction_deg:.0f} deg", flush=True)
+        mean_u = float(np.mean([w["u_ms"] for w in winds]))
+        mean_v = float(np.mean([w["v_ms"] for w in winds]))
+        pblh = [w["pblh_m"] for w in winds if "pblh_m" in w]
+        wind_stats.update(
+            mean_wind_speed_ms=float(np.mean([w["speed_ms"] for w in winds])),   # mean of hourly speeds
+            resultant_wind_speed_ms=float(np.hypot(mean_u, mean_v)),            # |mean vector|, <= the above
+            mean_wind_direction_from_deg=float(_wind_dir_from_uv(mean_u, mean_v)),
+            mean_pblh_m=float(np.mean(pblh)) if pblh else nan,
+        )
+        print(f"Mean {args.wind_source} wind over {len(winds)} hour(s): "
+              f"{wind_stats['mean_wind_speed_ms']:.2f} m/s mean speed, "
+              f"{wind_stats['resultant_wind_speed_ms']:.2f} m/s resultant, "
+              f"from {wind_stats['mean_wind_direction_from_deg']:.0f} deg"
+              + (f"; mean PBLH {wind_stats['mean_pblh_m']:.0f} m" if pblh else ""), flush=True)
     else:
-        mean_wind_speed_ms = float("nan")
-        mean_wind_direction_deg = float("nan")
         print("[warn] no HRRR wind data available -- wind metadata will be NaN", flush=True)
 
     ok, failed = 0, 0
@@ -560,10 +605,10 @@ def main():
     print(f"Total valid pixel observations binned: {total_obs}")
     print(f"Grid cells with data: {n_cells_with_data}/{grid.n * grid.n}")
 
-    save_outputs(args, grid, mean, dist, mean_wind_speed_ms, mean_wind_direction_deg, len(winds))
+    save_outputs(args, grid, mean, dist, wind_stats)
 
 
-def save_outputs(args, grid, mean, dist, mean_wind_speed_ms, mean_wind_direction_deg, n_wind_hours):
+def save_outputs(args, grid, mean, dist, wind_stats):
     os.makedirs(args.outdir, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base = f"{args.name}_{args.start}_{args.end}".replace(":", "").replace(" ", "_")
@@ -587,12 +632,15 @@ def save_outputs(args, grid, mean, dist, mean_wind_speed_ms, mean_wind_direction
             cloud_fraction_max=args.cloud_frac_max, sza_max_deg=args.sza_max,
             variable=args.variable, product=f"{SHORT_NAME} {VERSION}",
             quality_filter="main_data_quality_flag == 0",
-            mean_wind_speed_ms=mean_wind_speed_ms,
-            mean_wind_direction_from_deg=mean_wind_direction_deg,
-            n_wind_hours=n_wind_hours,
-            wind_note="HRRR 10m wind speed/direction averaged (vector mean for direction) across all "
-                      "unique granule observation hours in the time span, for reference only -- no "
-                      "rotation is applied to the grid (see tempo_no2_scene_average_wind_rotated.py for that).",
+            wind_source=args.wind_source,
+            pblh_mode=args.pblh_mode if args.wind_source == "pblh" else "",
+            **wind_stats,
+            wind_note="HRRR wind (at the planetary boundary layer height for --wind-source pblh, else 10 m) "
+                      "averaged across all unique granule observation hours in the time span, for reference "
+                      "only. mean_wind_speed_ms is the mean of the hourly speeds; resultant_wind_speed_ms is "
+                      "the magnitude of the mean u/v vector (smaller whenever direction varies) and "
+                      "mean_wind_direction_from_deg is that vector's direction. No rotation is applied to the "
+                      "grid (see tempo_no2_scene_average_wind_rotated.py for that).",
             note="Negative NO2 column values are retained per NASA TEMPO usage guidance.",
             generated=stamp,
         ),

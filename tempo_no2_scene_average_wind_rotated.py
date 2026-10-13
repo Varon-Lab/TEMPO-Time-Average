@@ -55,7 +55,7 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 sys.path.append('datasets/')
 from tempo_no2_scene_average import SHORT_NAME, VERSION, SceneGrid, pixel_area_km2, search_bbox, slim_downloaded_files
-from get_hrrr import get_hrrr_wind_10m, get_hrrr_wind_agl
+from get_hrrr import get_hrrr_wind_10m, get_hrrr_wind_agl, get_hrrr_wind_pblh
 
 
 def parse_args():
@@ -86,10 +86,15 @@ def parse_args():
                          "granule's size) at full spatial resolution -- no cropping, so a future run with a "
                          "different --radius-km/--lat/--lon over the same cached granules still works. "
                          "Mutually pointless with --cleanup-downloads (nothing would be left to slim).")
-    p.add_argument("--wind-source", choices=["10m", "agl"], default="10m",
+    p.add_argument("--wind-source", choices=["10m", "agl", "pblh"], default="10m",
                     help="HRRR wind field used for rotation: 10m surface wind (default, simplest choice for "
-                         "surface-level sources) or an above-ground-level height/layer (better for tall stacks "
-                         "or elevated plumes; use --agl-z or --agl-layer).")
+                         "surface-level sources), an above-ground-level height/layer (better for tall stacks "
+                         "or elevated plumes; use --agl-z or --agl-layer), or the wind at HRRR's own "
+                         "planetary boundary layer height (hour-by-hour; see --pblh-mode). 'pblh' fetches only "
+                         "the needed messages of each hour's wrfprs file (~50 MB of ~340 MB) via .idx byte ranges.")
+    p.add_argument("--pblh-mode", choices=["level", "layer"], default="level",
+                    help="With --wind-source pblh: 'level' = wind at z = PBLH (default); 'layer' = mean wind "
+                         "over 10 m..PBLH (mixed-layer mean).")
     p.add_argument("--agl-z", type=float, default=400.0, help="AGL height in meters if --wind-source agl and no --agl-layer given (default 400)")
     p.add_argument("--agl-layer", default=None, help="AGL layer 'z0,z1' in meters, e.g. '300,500', if --wind-source agl (overrides --agl-z)")
     p.add_argument("--hrrr-cache", default=None, help="Local cache dir for HRRR GRIB files (default: <outdir>/_hrrr_cache)")
@@ -175,20 +180,27 @@ def granule_hour(fileobj):
     return t_mean.replace(minute=0, second=0, microsecond=0, tzinfo=None)
 
 
-def _wind_value_cache_path(cache_dir, hour_dt, lat, lon, wind_source, agl_z, agl_layer):
-    tag = (agl_layer.replace(",", "-") if agl_layer else f"{agl_z:g}") if wind_source == "agl" else "10m"
+def _wind_value_cache_path(cache_dir, hour_dt, lat, lon, wind_source, agl_z, agl_layer, pblh_mode="level"):
+    if wind_source == "agl":
+        tag = agl_layer.replace(",", "-") if agl_layer else f"{agl_z:g}"
+    elif wind_source == "pblh":
+        tag = pblh_mode
+    else:
+        tag = "10m"
     fname = f"wind_{wind_source}_{tag}_{lat:.4f}_{lon:.4f}_{hour_dt:%Y%m%dT%H}.json"
     d = os.path.join(cache_dir, "_wind_value_cache")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, fname)
 
 
-def _grib_path_for_hour(cache_dir, hour_dt, wind_source):
-    """Reconstructs get_hrrr.py's deterministic download path for an hour without
-    calling it -- lets a cache-hit also sweep a stray leftover GRIB file, e.g. one
-    downloaded before --cleanup-hrrr-grib was in use."""
-    product = "wrfsfc" if wind_source == "10m" else "wrfprs"
-    return os.path.join(cache_dir, f"{hour_dt:%Y%m%d}.hrrr.t{hour_dt:%H}z.{product}f00.grib2")
+def _grib_paths_for_hour(cache_dir, hour_dt, wind_source):
+    """Reconstructs get_hrrr.py's deterministic download path(s) for an hour without
+    calling it -- lets a cache-hit also sweep stray leftover GRIB files, e.g. ones
+    downloaded before --cleanup-hrrr-grib was in use. For 'pblh' that includes the small
+    wrfprs subset file plus the full wrfsfc/wrfprs files older runs or fallbacks may leave."""
+    names = {"10m": ["wrfsfcf00.grib2"], "agl": ["wrfprsf00.grib2"],
+             "pblh": ["wrfprsf00.pblh.grib2", "wrfprsf00.grib2", "wrfsfcf00.grib2"]}[wind_source]
+    return [os.path.join(cache_dir, f"{hour_dt:%Y%m%d}.hrrr.t{hour_dt:%H}z.{n}") for n in names]
 
 
 def _cleanup_grib(grib_path):
@@ -211,18 +223,32 @@ def _cleanup_grib(grib_path):
             pass
 
 
-def _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir):
+def _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir, pblh_mode="level"):
+    """Returns (result dict, list of GRIB paths this fetch used)."""
     if wind_source == "10m":
         w = get_hrrr_wind_10m(lat, lon, hour_dt, cache=cache_dir)
         result = {"dir_from_deg": w["dir_from_deg"], "speed_ms": w["speed_ms"], "u_ms": w["u10_ms"], "v_ms": w["v10_ms"]}
+        gribs = [w.get("grib_path")]
+    elif wind_source == "pblh":
+        w = get_hrrr_wind_pblh(lat, lon, hour_dt, mode=pblh_mode, cache=cache_dir)
+        result = {"dir_from_deg": w["dir_from_deg"], "speed_ms": w["speed_ms"], "u_ms": w["u_ms"], "v_ms": w["v_ms"],
+                  "pblh_m": w["pblh_m"]}
+        gribs = [w.get("grib_path"), w.get("grib_path_sfc")]
     else:
         layer = tuple(float(v) for v in agl_layer.split(",")) if agl_layer else None
         w = get_hrrr_wind_agl(lat, lon, hour_dt, z_agl=agl_z, layer=layer, cache=cache_dir)
         result = {"dir_from_deg": w["dir_from_deg"], "speed_ms": w["speed_ms"], "u_ms": w["u_ms"], "v_ms": w["v_ms"]}
-    return result, w.get("grib_path")
+        gribs = [w.get("grib_path")]
+    return result, gribs
 
 
-def fetch_wind(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir, cleanup_grib=False):
+def _cleanup_gribs(grib_paths):
+    for g in grib_paths:
+        _cleanup_grib(g)
+
+
+
+def fetch_wind(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir, cleanup_grib=False, pblh_mode="level"):
     """Looks up (and persistently caches) just the computed wind result, not the raw
     GRIB bytes. This matters for two reasons: (1) get_hrrr.py's 10m-wind path opens its
     GRIB file with cfgrib's index caching disabled (indexpath=""), so re-parsing the
@@ -240,27 +266,26 @@ def fetch_wind(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir, clea
     so a bad file never self-heals on its own), the cached GRIB + any stale cfgrib .idx
     sidecar are deleted and the fetch is retried exactly once, forcing a fresh
     download."""
-    cache_path = _wind_value_cache_path(cache_dir, hour_dt, lat, lon, wind_source, agl_z, agl_layer)
+    cache_path = _wind_value_cache_path(cache_dir, hour_dt, lat, lon, wind_source, agl_z, agl_layer, pblh_mode)
     if os.path.isfile(cache_path):
         with open(cache_path) as f:
             result = json.load(f)
         if cleanup_grib:
-            _cleanup_grib(_grib_path_for_hour(cache_dir, hour_dt, wind_source))
+            _cleanup_gribs(_grib_paths_for_hour(cache_dir, hour_dt, wind_source))
         return result
 
     try:
-        result, grib_path = _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir)
+        result, gribs = _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir, pblh_mode)
     except Exception as e:
-        stale_path = _grib_path_for_hour(cache_dir, hour_dt, wind_source)
         print(f"  [hrrr] fetch failed for {hour_dt} ({e}); deleting cached GRIB/index and retrying once...", flush=True)
-        _cleanup_grib(stale_path)
-        result, grib_path = _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir)
+        _cleanup_gribs(_grib_paths_for_hour(cache_dir, hour_dt, wind_source))
+        result, gribs = _fetch_hrrr_wind_raw(hour_dt, lat, lon, wind_source, agl_z, agl_layer, cache_dir, pblh_mode)
 
     with open(cache_path, "w") as f:
         json.dump(result, f)
 
     if cleanup_grib:
-        _cleanup_grib(grib_path)
+        _cleanup_gribs(gribs)
 
     return result
 
@@ -283,6 +308,7 @@ def _read_cached_nox(cache_dir, facility_id, hour_dt):
         with open(p) as f:
             return json.load(f)["nox_instack_kg_s"]
     return None
+
 
 
 def fetch_campd_day(day, facility_id, lat, lon, cache_dir, max_retries=4, base_delay_s=5.0):
@@ -453,7 +479,7 @@ def main():
     wind_fn = functools.partial(
         fetch_wind, lat=args.lat, lon=args.lon, wind_source=args.wind_source,
         agl_z=args.agl_z, agl_layer=args.agl_layer, cache_dir=hrrr_cache,
-        cleanup_grib=args.cleanup_hrrr_grib,
+        cleanup_grib=args.cleanup_hrrr_grib, pblh_mode=args.pblh_mode,
     )
     wind_results = run_concurrent(wind_fn, unique_hours, args.wind_workers, "HRRR wind fetch")
     wind_by_hour = {h: w for h, w in zip(unique_hours, wind_results) if w is not None}
@@ -531,6 +557,8 @@ def save_outputs(args, grid, mean, dist, unique_hours, wind_by_hour, theta_by_ho
     base = f"{args.name}_{args.start}_{args.end}_windrotated".replace(":", "").replace(" ", "_")
 
     used_speeds = [wind_by_hour[h]["speed_ms"] for h in theta_by_hour]
+    used_pblh = [wind_by_hour[h]["pblh_m"] for h in theta_by_hour if "pblh_m" in wind_by_hour[h]]
+    mean_pblh_used_m = float(np.mean(used_pblh)) if used_pblh else float("nan")
     mean_wind_speed_ms = float(np.mean(used_speeds)) if used_speeds else float("nan")
     min_wind_speed_used_ms = float(np.min(used_speeds)) if used_speeds else float("nan")
     max_wind_speed_used_ms = float(np.max(used_speeds)) if used_speeds else float("nan")
@@ -555,6 +583,8 @@ def save_outputs(args, grid, mean, dist, unique_hours, wind_by_hour, theta_by_ho
             wind_rotated="true", wind_source=args.wind_source,
             agl_z_m=args.agl_z if args.wind_source == "agl" and not args.agl_layer else -1.0,
             agl_layer=args.agl_layer or "",
+            pblh_mode=args.pblh_mode if args.wind_source == "pblh" else "",
+            mean_pblh_used_m=mean_pblh_used_m,
             n_unique_wind_hours=len(unique_hours),
             n_wind_hours_used_in_average=len(theta_by_hour),
             min_wind_speed_ms=args.min_wind_speed,
@@ -586,8 +616,10 @@ def save_outputs(args, grid, mean, dist, unique_hours, wind_by_hour, theta_by_ho
     for h, w in sorted(wind_by_hour.items()):
         row = {"hour_utc": h, "dir_from_deg": w["dir_from_deg"], "speed_ms": w["speed_ms"],
                "u_ms": w["u_ms"], "v_ms": w["v_ms"], "used_in_average": h in theta_by_hour}
+        if "pblh_m" in w:
+            row["pblh_m"] = w["pblh_m"]
         if args.facility_id:
-            row["nox_instack_kg_s"] = nox_by_hour.get(h, np.nan)
+            row["nox_instack_kg_s"] = nox_by_hour.get(h, float('nan'))
         wind_rows.append(row)
     wind_df = pd.DataFrame(wind_rows)
     wind_df.to_csv(wind_csv_path, index=False)
@@ -633,5 +665,6 @@ def plot_scene(args, grid, mean, png_path):
     print(f"Wrote {png_path}")
 
 
+# Backwards-compatible alias for file-wide behavior; keeps end-user API stable
 if __name__ == "__main__":
     main()
