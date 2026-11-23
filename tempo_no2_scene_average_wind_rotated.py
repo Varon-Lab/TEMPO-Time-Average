@@ -54,12 +54,17 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 
 sys.path.append('datasets/')
-from tempo_no2_scene_average import SHORT_NAME, VERSION, SceneGrid, pixel_area_km2, search_bbox, slim_downloaded_files
+from tempo_no2_scene_average import (COMPOUNDS, SceneGrid, explain_no_results, find_cloud_fraction, pixel_area_km2,
+                                      resolve_compound, search_bbox, slim_downloaded_files, slim_groups)
 from get_hrrr import get_hrrr_wind_10m, get_hrrr_wind_agl, get_hrrr_wind_pblh
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--compound", choices=sorted(COMPOUNDS), default="no2",
+                   help="Which TEMPO L2 product to average: no2 (default) or hcho. By default hcho writes to "
+                        "./tempo_output_hcho, since the file names are the same for every compound.")
+    p.add_argument("--version", default=None, help="Collection version (default: the compound's, e.g. V04)")
     p.add_argument("--lat", type=float, required=True, help="Source latitude (deg north)")
     p.add_argument("--lon", type=float, required=True, help="Source longitude (deg east)")
     p.add_argument("--start", required=True, help="Start of time span, e.g. 2025-06-01")
@@ -69,11 +74,10 @@ def parse_args():
     p.add_argument("--cloud-frac-max", type=float, default=0.2, help="Max eff_cloud_fraction to keep (default 0.2)")
     p.add_argument("--sza-max", type=float, default=70.0, help="Max solar zenith angle in degrees to keep (default 70)")
     p.add_argument("--name", default="source", help="Label for output filenames/titles")
-    p.add_argument("--outdir", default="./tempo_output", help="Output directory")
+    p.add_argument("--outdir", default=None, help="Output directory (default ./tempo_output, or ./tempo_output_<compound>)")
     p.add_argument("--workers", type=int, default=8, help="Concurrent granule download/processing threads (default 8)")
-    p.add_argument("--variable", default="vertical_column_troposphere",
-                    choices=["vertical_column_troposphere", "vertical_column_stratosphere"],
-                    help="Product variable to average (default vertical_column_troposphere)")
+    p.add_argument("--variable", default=None,
+                    help="Product variable to average (default: vertical_column_troposphere for no2, vertical_column for hcho)")
     p.add_argument("--mode", choices=["download", "stream"], default="download",
                     help="'download' fetches full granules locally then reads them (recommended). "
                          "'stream' reads only needed variables remotely without downloading, but is "
@@ -379,14 +383,14 @@ def process_granule_rotated(file_hour, grid, variable, cloud_frac_max, sza_max, 
         lon = geo["longitude"].values
         qf = prod["main_data_quality_flag"].values
         val = prod[variable].values
-        cf = supp["eff_cloud_fraction"].values
+        cf = find_cloud_fraction(supp, prod)
         sza = geo["solar_zenith_angle"].values
 
         mask = (
             (qf == 0)
             & (cf < cloud_frac_max)
             & (sza < sza_max)
-            & np.isfinite(val)
+            & np.isfinite(val) & (np.abs(val) < 1e30)      # also drop an unmasked fill value, should a product have one
             & (lat > grid.lat0 - 2) & (lat < grid.lat0 + 2)
             & (lon > grid.lon0 - 3) & (lon < grid.lon0 + 3)
         )
@@ -428,7 +432,7 @@ def process_granule_rotated(file_hour, grid, variable, cloud_frac_max, sza_max, 
 
 
 def main():
-    args = parse_args()
+    args = resolve_compound(parse_args())
     if args.wind_source == "agl" and args.agl_layer:
         parts = args.agl_layer.split(",")
         if len(parts) != 2:
@@ -440,13 +444,14 @@ def main():
         sys.exit("Earthdata login failed. Check ~/.netrc (machine urs.earthdata.nasa.gov).")
 
     bbox = search_bbox(args.lat, args.lon, args.radius_km)
-    print(f"Searching {SHORT_NAME} {VERSION} granules, {args.start} to {args.end}, bbox={bbox}")
+    print(f"Searching {args.cfg['short_name']} {args.version} granules, {args.start} to {args.end}, bbox={bbox}")
     results = earthaccess.search_data(
-        short_name=SHORT_NAME, version=VERSION,
+        short_name=args.cfg["short_name"], version=args.version,
         temporal=(args.start, args.end), bounding_box=bbox,
     )
     print(f"Found {len(results)} granules")
     if not results:
+        explain_no_results(args.cfg["short_name"], args.version)
         sys.exit("No granules found for the given time span/location.")
 
     grid = SceneGrid(args.lat, args.lon, args.radius_km, args.grid_res_km)
@@ -459,7 +464,7 @@ def main():
         print("Download complete.", flush=True)
         if args.slim_downloads:
             print(f"Slimming {len(files)} downloaded granule(s)...", flush=True)
-            slim_downloaded_files(files)
+            slim_downloaded_files(files, None if args.compound == "no2" else slim_groups(args.cfg, args.variable))
     else:
         print(f"Opening {len(results)} granule streams...", flush=True)
         files = earthaccess.open(results)
@@ -563,12 +568,13 @@ def save_outputs(args, grid, mean, dist, unique_hours, wind_by_hour, theta_by_ho
     min_wind_speed_used_ms = float(np.min(used_speeds)) if used_speeds else float("nan")
     max_wind_speed_used_ms = float(np.max(used_speeds)) if used_speeds else float("nan")
 
+    cfg = args.cfg
     ds = xr.Dataset(
-        data_vars=dict(
-            no2_troposphere_mean=(("y", "x"), mean, {"units": "molecules/cm^2", "long_name": f"time-averaged {args.variable}, wind-rotated"}),
-            n_observations=(("y", "x"), grid.count, {"long_name": "number of valid L2 pixel observations binned into this cell"}),
-            distance_km=(("y", "x"), dist, {"units": "km", "long_name": "distance from source"}),
-        ),
+        data_vars={
+            cfg["out_var"]: (("y", "x"), mean, {"units": "molecules/cm^2", "long_name": f"time-averaged {args.variable}, wind-rotated"}),
+            "n_observations": (("y", "x"), grid.count, {"long_name": "number of valid L2 pixel observations binned into this cell"}),
+            "distance_km": (("y", "x"), dist, {"units": "km", "long_name": "distance from source"}),
+        },
         coords=dict(
             x=("x", grid.centers_km, {"units": "km", "long_name": "downwind distance from source"}),
             y=("y", grid.centers_km, {"units": "km", "long_name": "crosswind distance from source (90 deg counterclockwise from downwind)"}),
@@ -578,7 +584,7 @@ def save_outputs(args, grid, mean, dist, unique_hours, wind_by_hour, theta_by_ho
             time_start=args.start, time_end=args.end,
             radius_km=args.radius_km, grid_res_km=args.grid_res_km,
             cloud_fraction_max=args.cloud_frac_max, sza_max_deg=args.sza_max,
-            variable=args.variable, product=f"{SHORT_NAME} {VERSION}",
+            variable=args.variable, product=f"{cfg['short_name']} {args.version}", compound=args.compound,
             quality_filter="main_data_quality_flag == 0",
             wind_rotated="true", wind_source=args.wind_source,
             agl_z_m=args.agl_z if args.wind_source == "agl" and not args.agl_layer else -1.0,
@@ -592,7 +598,7 @@ def save_outputs(args, grid, mean, dist, unique_hours, wind_by_hour, theta_by_ho
             min_wind_speed_used_ms=min_wind_speed_used_ms,
             max_wind_speed_used_ms=max_wind_speed_used_ms,
             facility_id=args.facility_id or "",
-            note="+x=downwind, +y=crosswind (90deg CCW from downwind). Negative NO2 column values "
+            note=f"+x=downwind, +y=crosswind (90deg CCW from downwind). Negative {cfg['species']} column values "
                  "are retained per NASA TEMPO usage guidance.",
             generated=stamp,
         ),
@@ -605,7 +611,7 @@ def save_outputs(args, grid, mean, dist, unique_hours, wind_by_hour, theta_by_ho
     xx, yy = np.meshgrid(grid.centers_km, grid.centers_km)
     df = pd.DataFrame({
         "x_downwind_km": xx.ravel(), "y_crosswind_km": yy.ravel(),
-        "no2_troposphere_mean": mean.ravel(),
+        cfg["out_var"]: mean.ravel(),
         "n_observations": grid.count.ravel(), "distance_km": dist.ravel(),
     })
     df.to_csv(csv_path, index=False)
@@ -654,7 +660,7 @@ def plot_scene(args, grid, mean, png_path):
     ax.set_aspect("equal")
     ax.legend(loc="upper right", fontsize=8)
     fig.suptitle(
-        f"TEMPO NO2 tropospheric column, wind-rotated time average\n"
+        f"{args.cfg['title']}, wind-rotated time average\n"
         f"{args.name} ({args.lat:.4f}, {args.lon:.4f}), {args.start} to {args.end}",
         fontsize=10, y=0.98,
     )

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """
-Time-average TEMPO L2 NO2 tropospheric column data over a circular scene
+Time-average TEMPO L2 NO2 tropospheric column data (or, with --compound hcho, the HCHO
+column) over a circular scene
 around a point source, gridded at approximately TEMPO's native resolution.
 
 Run with the `emit_nox_env` conda environment, e.g.:
@@ -77,13 +78,84 @@ from get_hrrr import get_hrrr_wind_10m, get_hrrr_wind_pblh, _wind_dir_from_uv
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
-SHORT_NAME = "TEMPO_NO2_L2"
+SHORT_NAME = "TEMPO_NO2_L2"      # NO2 defaults, kept because other scripts import them
 VERSION = "V04"
 VARIABLE = "vertical_column_troposphere"
+
+# Everything that differs between the TEMPO L2 products this pipeline can average. The granule layout
+# (geolocation / product / support_data groups, main_data_quality_flag, pixel bounds, ...) is shared;
+# only the product, the column variable and the labels change. HCHO's names below are what I expect
+# from the TEMPO HCHO L2 user guide -- confirm them on a real granule with `--compound hcho --inspect`.
+COMPOUNDS = {
+    "no2": dict(
+        short_name="TEMPO_NO2_L2", version="V04",
+        variable="vertical_column_troposphere",
+        variables=("vertical_column_troposphere", "vertical_column_stratosphere"),
+        out_var="no2_troposphere_mean", species="NO2", title="TEMPO NO2 tropospheric column",
+        molar_mass_g_mol=46.0, mass_ratio=1.38, mass_label="NOx",      # NO2 column -> NOx mass, as in the emission analysis
+    ),
+    "hcho": dict(
+        short_name="TEMPO_HCHO_L2", version="V04",
+        variable="vertical_column", variables=("vertical_column",),
+        out_var="hcho_column_mean", species="HCHO", title="TEMPO HCHO column",
+        molar_mass_g_mol=30.026, mass_ratio=1.0, mass_label="HCHO",
+    ),
+}
+# eff_cloud_fraction is the NO2 name; the others are fallbacks in case HCHO files name it differently
+CLOUD_VARS = ("eff_cloud_fraction", "cloud_fraction", "amf_cloud_fraction")
+GEO_VARS = ["latitude", "longitude", "latitude_bounds", "longitude_bounds", "solar_zenith_angle", "time"]
+
+
+def resolve_compound(args):
+    """Fill in the per-compound defaults on parsed args (args.cfg, version, variable, outdir)."""
+    cfg = COMPOUNDS[args.compound]
+    args.cfg = cfg
+    args.version = args.version or cfg["version"]
+    args.variable = args.variable or cfg["variable"]
+    if args.variable not in cfg["variables"]:
+        print(f"[note] --variable {args.variable!r} is not one of the known {args.compound} variables "
+              f"{cfg['variables']}; using it as given", flush=True)
+    if args.outdir is None:
+        # same file names for every compound, so keep each compound's outputs in its own folder
+        args.outdir = "./tempo_output" if args.compound == "no2" else f"./tempo_output_{args.compound}"
+    return args
+
+
+def find_cloud_fraction(supp, prod=None):
+    """The granule's effective cloud fraction array, whichever of CLOUD_VARS it is called."""
+    for ds in (supp, prod):
+        if ds is None:
+            continue
+        for name in CLOUD_VARS:
+            if name in ds.variables:
+                return ds[name].values
+    raise KeyError(f"no cloud fraction variable among {CLOUD_VARS}; support_data has {sorted(supp.data_vars)}")
+
+
+def explain_no_results(short_name, version):
+    """Say why a search came back empty (wrong version? wrong product name?) instead of just 'none'."""
+    try:
+        import earthaccess
+        versions = sorted({str(c.version()) for c in earthaccess.search_datasets(short_name=short_name)})
+        if not versions:
+            print(f"[hint] CMR has no collection named {short_name}", flush=True)
+        elif version not in versions:
+            print(f"[hint] {short_name} exists with versions {versions}, not {version} -- rerun with --version", flush=True)
+        else:
+            print(f"[hint] {short_name} {version} exists; this time span / location may simply have no granules", flush=True)
+    except Exception as e:
+        print(f"[hint] couldn't query the available versions ({e})", flush=True)
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--compound", choices=sorted(COMPOUNDS), default="no2",
+                   help="Which TEMPO L2 product to average: no2 (default) or hcho. Each compound writes the same file "
+                        "names, so by default hcho goes to ./tempo_output_hcho instead of ./tempo_output.")
+    p.add_argument("--version", default=None, help="Collection version (default: the compound's, e.g. V04)")
+    p.add_argument("--inspect", action="store_true",
+                   help="Download one granule from the search, print its groups/variables, check the ones this "
+                        "pipeline reads exist for --compound, and exit (use this to confirm HCHO variable names)")
     p.add_argument("--lat", type=float, required=True, help="Source latitude (deg north)")
     p.add_argument("--lon", type=float, required=True, help="Source longitude (deg east)")
     p.add_argument("--start", required=True, help="Start of time span, e.g. 2025-06-01 or 2025-06-01T00:00:00")
@@ -93,10 +165,10 @@ def parse_args():
     p.add_argument("--cloud-frac-max", type=float, default=0.2, help="Max eff_cloud_fraction to keep (default 0.2)")
     p.add_argument("--sza-max", type=float, default=70.0, help="Max solar zenith angle in degrees to keep (default 70)")
     p.add_argument("--name", default="source", help="Label for output filenames/titles")
-    p.add_argument("--outdir", default="./tempo_output", help="Output directory")
+    p.add_argument("--outdir", default=None, help="Output directory (default ./tempo_output, or ./tempo_output_<compound>)")
     p.add_argument("--workers", type=int, default=8, help="Concurrent granule download/processing threads (default 8)")
-    p.add_argument("--variable", default=VARIABLE, choices=["vertical_column_troposphere", "vertical_column_stratosphere"],
-                    help="Product variable to average (default vertical_column_troposphere)")
+    p.add_argument("--variable", default=None,
+                    help="Product variable to average (default: vertical_column_troposphere for no2, vertical_column for hcho)")
     p.add_argument("--mode", choices=["download", "stream"], default="download",
                     help="'download' fetches full granules locally then reads them (recommended over "
                          "higher-latency network paths; ~150MB/granule). 'stream' reads only the needed "
@@ -223,7 +295,14 @@ SLIM_GROUPS = {
 }
 
 
-def slim_tempo_granule(src_path, dst_path, complevel=4):
+def slim_groups(cfg, variable=None):
+    """SLIM_GROUPS for a compound: the geolocation fields, the quality flag + the compound's column variables
+    (+ `variable` if it's something else), and whichever cloud-fraction variable the files have."""
+    product = ["main_data_quality_flag"] + [v for v in dict.fromkeys(list(cfg["variables"]) + ([variable] if variable else []))]
+    return {"geolocation": list(GEO_VARS), "product": product, "support_data": list(CLOUD_VARS)}
+
+
+def slim_tempo_granule(src_path, dst_path, complevel=4, groups=None):
     """Rewrites a downloaded TEMPO L2 granule keeping only the variables this pipeline
     ever reads (see SLIM_GROUPS), at full mirror_step x xtrack resolution -- no spatial
     cropping, so a slimmed file supports any future --radius-km/--lat/--lon within the
@@ -233,9 +312,16 @@ def slim_tempo_granule(src_path, dst_path, complevel=4):
     5x-larger stress-test radius."""
     opened, slimmed = {}, {}
     try:
-        for group, keep_vars in SLIM_GROUPS.items():
+        for group, keep_vars in (groups or SLIM_GROUPS).items():
             opened[group] = xr.open_dataset(src_path, group=group, engine="h5netcdf")
-            slimmed[group] = opened[group][keep_vars]
+            present = [v for v in keep_vars if v in opened[group].data_vars or v in opened[group].coords]
+            if group == "geolocation" and len(present) < len(keep_vars):
+                raise KeyError(f"geolocation is missing {sorted(set(keep_vars) - set(present))}")
+            if group == "product" and len(present) < 2:        # only the quality flag found: the column variable isn't there
+                raise KeyError(f"none of {keep_vars[1:]} found in the product group")
+            if group == "support_data" and not present:
+                raise KeyError(f"none of {keep_vars} found in support_data")
+            slimmed[group] = opened[group][present]
 
         xr.Dataset(attrs={
             "slimmed_by": "tempo_no2_scene_average.slim_tempo_granule",
@@ -259,7 +345,7 @@ def is_slimmed(path):
         return False
 
 
-def slim_downloaded_files(files):
+def slim_downloaded_files(files, groups=None):
     """In-place slim a list of just-downloaded granule paths (see slim_tempo_granule).
     Skips any file that's already slimmed (e.g. reusing a --download-dir across runs,
     or a granule search that overlaps files a prior run already slimmed)."""
@@ -275,7 +361,7 @@ def slim_downloaded_files(files):
             continue
         tmp = f + ".slim.tmp"
         try:
-            slim_tempo_granule(f, tmp)
+            slim_tempo_granule(f, tmp, groups=groups)
             size_after = os.path.getsize(tmp)
             os.replace(tmp, f)
             total_before += size_before
@@ -432,14 +518,14 @@ def process_granule(fileobj, grid, variable, cloud_frac_max, sza_max):
         lon = geo["longitude"].values
         qf = prod["main_data_quality_flag"].values
         val = prod[variable].values
-        cf = supp["eff_cloud_fraction"].values
+        cf = find_cloud_fraction(supp, prod)
         sza = geo["solar_zenith_angle"].values
 
         mask = (
             (qf == 0)
             & (cf < cloud_frac_max)
             & (sza < sza_max)
-            & np.isfinite(val)
+            & np.isfinite(val) & (np.abs(val) < 1e30)      # also drop an unmasked fill value, should a product have one
             & (lat > grid.lat0 - 2) & (lat < grid.lat0 + 2)
             & (lon > grid.lon0 - 3) & (lon < grid.lon0 + 3)
         )
@@ -477,8 +563,45 @@ def process_granule(fileobj, grid, variable, cloud_frac_max, sza_max):
                 pass
 
 
+def inspect_granule(path, cfg, variable=None):
+    """Print a granule's groups/variables and check that everything this pipeline reads is there for the
+    given compound config -- the quick way to confirm (or fix) HCHO variable names on a real file."""
+    variable = variable or cfg["variable"]
+    found = {}
+    print(f"\n{path}")
+    for g in ("geolocation", "product", "support_data"):
+        with xr.open_dataset(path, group=g, engine="h5netcdf") as ds:
+            found[g] = {n: v for n, v in ds.variables.items()}
+            print(f"\n[{g}]")
+            for n, v in sorted(found[g].items()):
+                print(f"  {n:36s} {str(tuple(v.dims)):26s} {str(v.attrs.get('units', '')):16s} {str(v.attrs.get('long_name', ''))[:58]}")
+    missing = [f"geolocation/{v}" for v in GEO_VARS if v not in found["geolocation"]]
+    missing += [f"product/{v}" for v in ("main_data_quality_flag", variable) if v not in found["product"]]
+    cloud = next((f"{g}/{n}" for g in ("support_data", "product") for n in CLOUD_VARS if n in found[g]), None)
+    if cloud is None:
+        missing.append(f"a cloud fraction ({', '.join(CLOUD_VARS)}) in support_data")
+    print("\n--- check for compound", cfg["species"], "---")
+    if missing:
+        print("MISSING:", ", ".join(missing))
+        cands = [n for n in found["product"] if "column" in n and "uncert" not in n and "error" not in n]
+        if cands:
+            print(f"column-like variables in product (try --variable): {cands}")
+    else:
+        print(f"OK -- column variable '{variable}', cloud fraction '{cloud}'")
+    if variable in found["product"]:
+        with xr.open_dataset(path, group="product", engine="h5netcdf") as ds:
+            a = np.asarray(ds[variable].values, dtype=float)
+        good = a[np.isfinite(a)]
+        if good.size:
+            print(f"{variable}: {good.size}/{a.size} finite; percentiles 1/50/99 = "
+                  + " / ".join(f"{np.percentile(good, q):.3g}" for q in (1, 50, 99))
+                  + f"  (units: {found['product'][variable].attrs.get('units', '?')}, _FillValue: {found['product'][variable].attrs.get('_FillValue', 'masked by xarray')})")
+        else:
+            print(f"{variable}: no finite values in this granule")
+
+
 def main():
-    args = parse_args()
+    args = resolve_compound(parse_args())
 
     import earthaccess
     auth = earthaccess.login(persist=True)
@@ -486,14 +609,21 @@ def main():
         sys.exit("Earthdata login failed. Check ~/.netrc (machine urs.earthdata.nasa.gov).")
 
     bbox = search_bbox(args.lat, args.lon, args.radius_km)
-    print(f"Searching {SHORT_NAME} {VERSION} granules, {args.start} to {args.end}, bbox={bbox}")
+    print(f"Searching {args.cfg['short_name']} {args.version} granules, {args.start} to {args.end}, bbox={bbox}")
     results = earthaccess.search_data(
-        short_name=SHORT_NAME, version=VERSION,
+        short_name=args.cfg["short_name"], version=args.version,
         temporal=(args.start, args.end), bounding_box=bbox,
     )
     print(f"Found {len(results)} granules")
     if not results:
+        explain_no_results(args.cfg["short_name"], args.version)
         sys.exit("No granules found for the given time span/location.")
+
+    if args.inspect:
+        download_dir = args.download_dir or os.path.join(args.outdir, "_granule_cache")
+        os.makedirs(download_dir, exist_ok=True)
+        inspect_granule(earthaccess.download(results[:1], local_path=download_dir)[0], args.cfg, args.variable)
+        return
 
     grid = SceneGrid(args.lat, args.lon, args.radius_km, args.grid_res_km)
 
@@ -505,7 +635,7 @@ def main():
         print("Download complete.", flush=True)
         if args.slim_downloads:
             print(f"Slimming {len(files)} downloaded granule(s)...", flush=True)
-            slim_downloaded_files(files)
+            slim_downloaded_files(files, None if args.compound == "no2" else slim_groups(args.cfg, args.variable))
     else:
         print(f"Opening {len(results)} granule streams...", flush=True)
         files = earthaccess.open(results)
@@ -615,14 +745,15 @@ def save_outputs(args, grid, mean, dist, wind_stats):
 
     lon2d, lat2d = grid.to_latlon.transform(*np.meshgrid(grid.centers_km * 1000, grid.centers_km * 1000))
 
+    cfg = args.cfg
     ds = xr.Dataset(
-        data_vars=dict(
-            no2_troposphere_mean=(("y", "x"), mean, {"units": "molecules/cm^2", "long_name": f"time-averaged {args.variable}"}),
-            n_observations=(("y", "x"), grid.count, {"long_name": "number of valid L2 pixel observations binned into this cell"}),
-            distance_km=(("y", "x"), dist, {"units": "km", "long_name": "distance from source"}),
-            latitude=(("y", "x"), lat2d, {"units": "degrees_north"}),
-            longitude=(("y", "x"), lon2d, {"units": "degrees_east"}),
-        ),
+        data_vars={
+            cfg["out_var"]: (("y", "x"), mean, {"units": "molecules/cm^2", "long_name": f"time-averaged {args.variable}"}),
+            "n_observations": (("y", "x"), grid.count, {"long_name": "number of valid L2 pixel observations binned into this cell"}),
+            "distance_km": (("y", "x"), dist, {"units": "km", "long_name": "distance from source"}),
+            "latitude": (("y", "x"), lat2d, {"units": "degrees_north"}),
+            "longitude": (("y", "x"), lon2d, {"units": "degrees_east"}),
+        },
         coords=dict(x=("x", grid.centers_km, {"units": "km", "long_name": "east distance from source"}),
                     y=("y", grid.centers_km, {"units": "km", "long_name": "north distance from source"})),
         attrs=dict(
@@ -630,7 +761,7 @@ def save_outputs(args, grid, mean, dist, wind_stats):
             time_start=args.start, time_end=args.end,
             radius_km=args.radius_km, grid_res_km=args.grid_res_km,
             cloud_fraction_max=args.cloud_frac_max, sza_max_deg=args.sza_max,
-            variable=args.variable, product=f"{SHORT_NAME} {VERSION}",
+            variable=args.variable, product=f"{cfg['short_name']} {args.version}", compound=args.compound,
             quality_filter="main_data_quality_flag == 0",
             wind_source=args.wind_source,
             pblh_mode=args.pblh_mode if args.wind_source == "pblh" else "",
@@ -641,7 +772,7 @@ def save_outputs(args, grid, mean, dist, wind_stats):
                       "the magnitude of the mean u/v vector (smaller whenever direction varies) and "
                       "mean_wind_direction_from_deg is that vector's direction. No rotation is applied to the "
                       "grid (see tempo_no2_scene_average_wind_rotated.py for that).",
-            note="Negative NO2 column values are retained per NASA TEMPO usage guidance.",
+            note=f"Negative {cfg['species']} column values are retained per NASA TEMPO usage guidance.",
             generated=stamp,
         ),
     )
@@ -656,7 +787,7 @@ def save_outputs(args, grid, mean, dist, wind_stats):
         "y_km": np.meshgrid(grid.centers_km, grid.centers_km)[1].ravel(),
         "lat": lat2d.ravel(),
         "lon": lon2d.ravel(),
-        "no2_troposphere_mean": mean.ravel(),
+        cfg["out_var"]: mean.ravel(),
         "n_observations": grid.count.ravel(),
         "distance_km": dist.ravel(),
     })
@@ -686,7 +817,7 @@ def plot_scene(args, grid, mean, png_path):
     ax.set_aspect("equal")
     ax.legend(loc="upper right", fontsize=8)
     fig.suptitle(
-        f"TEMPO NO2 tropospheric column, time-averaged\n"
+        f"{args.cfg['title']}, time-averaged\n"
         f"{args.name} ({args.lat:.4f}, {args.lon:.4f}), {args.start} to {args.end}",
         fontsize=10, y=0.98,
     )
