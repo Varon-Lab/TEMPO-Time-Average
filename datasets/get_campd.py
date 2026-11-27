@@ -4,14 +4,22 @@ import pandas as pd
 from datetime import datetime, timedelta
 from tzfpy import get_tz
 
-sys.path.append('../emit-retr/')
+import os
 
-CAMPD_KEY_PATH = '/orcd/pool/005/dvaron_shared/kgauld/emit-nox-plumes/secrets/CAMPD_APIKEY'
+
+def _api_key():
+    """CAMPD API key from $CAMPD_API_KEY, or from the file named by $CAMPD_KEY_FILE."""
+    key = os.environ.get("CAMPD_API_KEY")
+    if not key and os.environ.get("CAMPD_KEY_FILE"):
+        with open(os.environ["CAMPD_KEY_FILE"], "r", encoding="utf-8") as f:
+            key = f.read()
+    if not key:
+        sys.exit("Set CAMPD_API_KEY (or CAMPD_KEY_FILE) to your EPA CAMPD API key")
+    return key.strip()
 
 
 def get_emission_rate(plant_info, obs_time, lead_time):
-    with open(CAMPD_KEY_PATH, 'r', encoding='utf-8') as file:
-        API_KEY = file.read()
+    API_KEY = _api_key()
 
     laglead = timedelta(days=1)
 
@@ -49,8 +57,7 @@ def get_emission_rate(plant_info, obs_time, lead_time):
 
 
 def get_emissions(plant_info, obs_time, lead_time):
-    with open(CAMPD_KEY_PATH, 'r', encoding='utf-8') as file:
-        API_KEY = file.read()
+    API_KEY = _api_key()
 
     laglead = timedelta(days=1)
 

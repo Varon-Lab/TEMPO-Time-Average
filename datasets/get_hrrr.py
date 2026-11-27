@@ -498,7 +498,7 @@ def get_hrrr_wind_pblh(lat, lon, date_time, mode="level", z_floor_m=10.0, cache=
 
 
 if __name__ == "__main__":
-    usecache='/orcd/data/dvaron/001/kgauld/HRRR'
+    usecache='./hrrr_cache'
     # dt = datetime(2025, 1, 21, 18)
     dt = datetime(2024, 10, 1, 19)
     # w = get_hrrr_wind_agl(42.34648458544964, -71.11735491561392, dt, layer=(300, 500))

@@ -1,0 +1,24 @@
+name: tempo-time-average
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - pandas
+  - scipy
+  - scikit-image
+  - matplotlib
+  - xarray
+  - netcdf4
+  - h5netcdf
+  - pyproj
+  - rasterio
+  - rioxarray
+  - cfgrib
+  - eccodes
+  - earthaccess
+  - requests
+  - tzfpy
+  - wget
+  - jupyterlab
+  - ipykernel

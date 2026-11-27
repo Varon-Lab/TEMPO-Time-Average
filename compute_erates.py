@@ -7,18 +7,9 @@ load later instead of recomputing.
     python compute_erates.py                              # all plants -> erates_cems.npz + erates_cems.csv
     python compute_erates.py --sites NEW_MADRID COLSTRIP  # just some
     python compute_erates.py --data-dir tempo_output --out results/erates_cems
-    python compute_erates.py --field srcrate                 # use the wind-adjusted source-rate rasters (see below)
 
 Reads <data-dir>/<PLANT>_<start>_<end>_windrotated.nc and ..._wind_hours.csv (the wind-rotated run
 outputs; run backfill_cems.py first if the CEMS columns are empty). Both rates are kg NOx / h.
-
---field srcrate reads <PLANT>_<start>_<end>_windrotated_srcrate.nc instead (written by
-make_source_rate_rasters.py; variable source_rate_kg_h = mean over snapshots of NO2 column x that hour's
-wind speed, already in kg NOx/h per cell). Everything else -- background subtraction, plume mask, the
-along-plume percentile -- is identical, but the across-wind sum is already a flux in kg/h, so nothing is
-converted and nothing is multiplied by the harmonic-mean wind speed. This drops the assumption that
-the emission is constant and uncorrelated with wind. Results default to erates_cems_srcrate.* so the
-column-based files aren't overwritten.
 
 Load the results in a notebook:
 
@@ -50,7 +41,6 @@ from scipy.ndimage import distance_transform_edt
 from skimage.restoration import denoise_tv_chambolle
 
 VAR = "no2_troposphere_mean"
-SRC_VAR = "source_rate_kg_h"          # variable in the *_srcrate.nc rasters (kg NOx/h per cell)
 
 MOLEC_TO_KG_NO2 = 46.0 / (6.022e23 * 1000.0)
 NOX_NO2_RATIO = 1.38
@@ -88,11 +78,8 @@ SITES = {
     "NEW_MADRID":    {"label": "New Madrid",     "color": "#BCBD22", "mask_sigma": 2},
     "Laramie_River": {"label": "Laramie River",  "color": "#17BECF",  "mask_sigma": 2},
     "COLSTRIP":      {"label": "Colstrip",       "color": "#1F77B4",     "mask_sigma": 2},
-    "LIMESTONE":     {"label": "Limestone",      "color": "tab:red",    "mask_sigma": 1.2},
     "FORT_MARTIN":   {"label": "Fort Martin",    "color": "#FF7F0E",  "mask_sigma": 1.2},
-    "WA_PARISH":     {"label": "W.A. Parish",    "color": "tab:pink",   "mask_sigma": 2},
     "LABADIE":       {"label": "Labadie",        "color": "#32EE32",   "mask_sigma": 2},
-    "NINEMILE_PT":   {"label": "Ninemile Point", "color": "tab:olive",  "mask_sigma": 2},
     "SCHERER":       {"label": "Scherer",        "color": "#7F7F7F",   "mask_sigma": 2},
     # "XAI_PP":        {"label": "xAI Colossus 2", "color": "cyan",      "mask_sigma":4}
 }
@@ -223,12 +210,9 @@ def load_bg_field(data_dir):
 # ============================================================
 # Emission rate per window
 # ============================================================
-def get_rates(loc_name, dates, MASK_SIGMA=2, THR_PCT=80, BG_METHOD='SCALAR', bg_field=None, data_dir="tempo_output",
-              use_srcrate=False):
+def get_rates(loc_name, dates, MASK_SIGMA=2, THR_PCT=80, BG_METHOD='SCALAR', bg_field=None, data_dir="tempo_output"):
     """Emission rate (satellite) and CEMS rate, kg NOx/h, for each consecutive pair in `dates`.
-    Same analysis as the notebook's get_rates, minus the diagnostic plotting. With use_srcrate=True the
-    field is the wind-adjusted source-rate raster (kg NOx/h per cell, wind speed already included), so
-    the across-wind sum is the flux directly. Returns
+    Same analysis as the notebook's get_rates, minus the diagnostic plotting. Returns
     (e_rates, cems_rates, has_data); a missing/failed window has e_rate 0 (as before) and
     has_data False when its input files don't exist."""
     n_windows = len(dates) - 1
@@ -239,7 +223,7 @@ def get_rates(loc_name, dates, MASK_SIGMA=2, THR_PCT=80, BG_METHOD='SCALAR', bg_
     for i in range(n_windows):
         start_date, end_date = dates[i], dates[i + 1]
         fnstub = f"{loc_name}_{start_date}_{end_date}_windrotated"
-        nc_path = f"{data_dir}/{fnstub}{'_srcrate' if use_srcrate else ''}.nc"
+        nc_path = f"{data_dir}/{fnstub}.nc"
         csv_path = f"{data_dir}/{fnstub}_wind_hours.csv"
         has_data[i] = os.path.isfile(nc_path) and os.path.isfile(csv_path)
         ds = None
@@ -263,7 +247,7 @@ def get_rates(loc_name, dates, MASK_SIGMA=2, THR_PCT=80, BG_METHOD='SCALAR', bg_
             if not np.isfinite(mean_wind):
                 raise ValueError("No valid wind observations were used in the composite.")
 
-            field = np.asarray(ds[SRC_VAR if use_srcrate else VAR].values, dtype=float)
+            field = np.asarray(ds[VAR].values, dtype=float)
 
             x = np.asarray(ds.x.values, dtype=float)
             y = np.asarray(ds.y.values, dtype=float)
@@ -301,14 +285,8 @@ def get_rates(loc_name, dates, MASK_SIGMA=2, THR_PCT=80, BG_METHOD='SCALAR', bg_
 
             plume = np.where(plume_mask, field_bgsub, 0.0)
 
-            if use_srcrate:
-                # raster is already kg NOx/h per cell with the wind speed folded in: the across-wind sum
-                # is the flux in kg/h -- no unit conversion, no multiplication by the mean wind
-                flux = np.nansum(plume, axis=0)
-                e_prof, to_kg_h = flux, 1.0
-            else:
-                flux = np.nansum(plume, axis=0) * 1e4 * PIX_PITCH_M
-                e_prof, to_kg_h = flux * MOLEC_TO_KG_NO2 * NOX_NO2_RATIO * mean_wind, 3600   # kg/s -> kg/h
+            flux = np.nansum(plume, axis=0) * 1e4 * PIX_PITCH_M
+            e_prof, to_kg_h = flux * MOLEC_TO_KG_NO2 * NOX_NO2_RATIO * mean_wind, 3600   # kg/s -> kg/h
             plume_extent = np.where(flux != 0)
             e_prof = e_prof[plume_extent]
 
@@ -341,10 +319,7 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-dir", default="tempo_output", help="Directory with the wind-rotated run outputs (default tempo_output)")
     p.add_argument("--out", default=None, help="Output path prefix; writes <out>.npz and <out>.csv "
-                   "(default erates_cems, or erates_cems_srcrate with --field srcrate)")
-    p.add_argument("--field", choices=["column", "srcrate"], default="column",
-                   help="'column' (default): plain NO2 column field x harmonic-mean wind. 'srcrate': the wind-adjusted "
-                        "source-rate rasters from make_source_rate_rasters.py (no wind multiplication)")
+                   "(default erates_cems)")
     p.add_argument("--sites", nargs="+", default=None, metavar="KEY",
                    help=f"Subset of plants to run (default all): {', '.join(SITES)}")
     p.add_argument("--first-month", default="2025-04", help="First month of the analysis windows (default 2025-04)")
@@ -356,9 +331,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    args.out = args.out or ("erates_cems_srcrate" if args.field == "srcrate" else "erates_cems")
-    if args.field == "srcrate" and args.bg_method != "SCALAR":
-        sys.exit("--bg-method other than SCALAR scales a NO2-column background field, which doesn't apply to --field srcrate")
+    args.out = args.out or "erates_cems"
     keys = args.sites or list(SITES)
     unknown = [k for k in keys if k not in SITES]
     if unknown:
@@ -366,8 +339,7 @@ def main():
 
     dates = build_windows(args.first_month, args.last_month)
     window_start, window_end = dates[:-1], dates[1:]
-    print(f"{len(window_start)} windows ({window_start[0]} .. {window_end[-1]}), {len(keys)} plants, data in {args.data_dir}, "
-          f"field = {args.field}")
+    print(f"{len(window_start)} windows ({window_start[0]} .. {window_end[-1]}), {len(keys)} plants, data in {args.data_dir}")
     bg_field = load_bg_field(args.data_dir) if args.bg_method != "SCALAR" else None
 
     arrays, rows = {}, []
@@ -375,8 +347,7 @@ def main():
         cfg = SITES[k]
         print(f"\n{k} (mask sigma {cfg['mask_sigma']})")
         e, c, has = get_rates(k, dates, MASK_SIGMA=cfg["mask_sigma"], THR_PCT=args.thr_pct,
-                              BG_METHOD=args.bg_method, bg_field=bg_field, data_dir=args.data_dir,
-                              use_srcrate=args.field == "srcrate")
+                              BG_METHOD=args.bg_method, bg_field=bg_field, data_dir=args.data_dir)
         arrays[f"erate_kg_h__{k}"], arrays[f"cems_kg_h__{k}"], arrays[f"has_data__{k}"] = e, c, has
         n_cems = int(np.isfinite(c).sum())
         print(f"  {int(has.sum())}/{len(has)} windows with input files | mean e-rate {e[has].mean() if has.any() else float('nan'):.0f} kg/h"
@@ -387,7 +358,7 @@ def main():
                                   "erate_kg_h": e, "cems_kg_h": c, "has_data": has}))
 
     meta = {"created": datetime.now().isoformat(timespec="seconds"), "data_dir": args.data_dir, "thr_pct": args.thr_pct,
-            "bg_method": args.bg_method, "field": args.field, "min_wind_ms": MIN_WIND_MS, "units": "kg NOx / h", "site_order": keys,
+            "bg_method": args.bg_method, "field": "column", "min_wind_ms": MIN_WIND_MS, "units": "kg NOx / h", "site_order": keys,
             "sites": {k: SITES[k] for k in keys}}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     np.savez(f"{args.out}.npz", window_start=window_start.astype(str), window_end=window_end.astype(str),

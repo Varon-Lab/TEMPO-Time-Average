@@ -45,7 +45,7 @@ import numpy as np
 import pandas as pd
 
 ENDPOINT = "https://api.epa.gov/easey/streaming-services/emissions/apportioned/hourly/by-facility"
-DEFAULT_KEY_FILE = "/orcd/pool/005/dvaron_shared/kgauld/emit-nox-plumes/secrets/CAMPD_APIKEY"
+DEFAULT_KEY_FILE = None
 LB_TO_KG = 0.453592
 SHORT_TON_LB = 2000.0
 FNAME_RE = re.compile(
@@ -105,9 +105,11 @@ def add_extra_locs(specs):
 
 def load_key(path):
     key = os.environ.get("CAMPD_API_KEY")
-    if not key:
+    if not key and path:
         with open(path, "r", encoding="utf-8") as f:
             key = f.read()
+    if not key:
+        sys.exit("Set CAMPD_API_KEY (or pass --key-file / set CAMPD_KEY_FILE) to your EPA CAMPD API key")
     return key.strip()
 
 

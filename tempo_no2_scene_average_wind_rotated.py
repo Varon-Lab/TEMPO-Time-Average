@@ -25,9 +25,8 @@ Requires everything tempo_no2_scene_average.py requires, plus:
 Optionally, pass --facility-id to also record the EPA CAMPD (CEMS) hourly
 NOx in-stack emission rate for that facility alongside the HRRR wind for
 every hour, for direct comparison against the satellite-derived estimate.
-This uses get_campd.py, which additionally requires `tzfpy`, `requests`,
-and a sibling ../emit-retr/config.py providing CONFIG['campd_key'] (only
-imported if --facility-id is actually given).
+This uses datasets/get_campd.py, which additionally requires `tzfpy`, `requests`,
+and a CAMPD API key in $CAMPD_API_KEY (only needed if --facility-id is given).
 
 Run:
     conda run -n emit_nox_env python tempo_no2_scene_average_wind_rotated.py \
@@ -329,7 +328,7 @@ def fetch_campd_day(day, facility_id, lat, lon, cache_dir, max_retries=4, base_d
     if os.path.isfile(marker_path):
         return True  # already fetched this day in a prior run -- per-hour cache already populated
 
-    from get_campd import get_emissions  # lazy: pulls in tzfpy + requests + ../emit-retr/config.py
+    from get_campd import get_emissions  # lazy: pulls in tzfpy + requests; needs $CAMPD_API_KEY
 
     plant_info = {"Fac_ID": facility_id, "LAT": lat, "LON": lon}
     obs_time_utc = datetime(day.year, day.month, day.day, 23, tzinfo=timezone.utc)

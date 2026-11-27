@@ -1,5 +1,8 @@
-tempo_output/
-PAPER_FIGS/
+# tempo_output/ is tracked (the analysis inputs). Skip the quick-look plots and the
+# per-window grid CSVs, which duplicate the .nc files and aren't read by any analysis.
+tempo_output/*.png
+tempo_output/*_windrotated.csv
+tempo_output/*_NOROT_*.csv
 OLDCODE/
 tempo_no2_granules/
 .ipynb_checkpoints/
